@@ -1,0 +1,428 @@
+name: Gerar APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.3
+      - name: Criar o projeto
+        run: |
+          mkdir -p app/src/main/java/com/dx/telasom
+          cat > app/build.gradle <<'FIM'
+          plugins { id "com.android.application" }
+
+          android {
+              namespace "com.dx.telasom"
+              compileSdk 36
+              defaultConfig {
+                  applicationId "com.dx.telasom"
+                  minSdk 29
+                  targetSdk 35
+                  versionCode 1
+                  versionName "1.0"
+                  ndk { abiFilters "arm64-v8a" }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_11
+                  targetCompatibility JavaVersion.VERSION_11
+              }
+          }
+
+          dependencies {
+              implementation "io.getstream:stream-webrtc-android:1.3.9"
+          }
+          FIM
+          cat > app/src/main/AndroidManifest.xml <<'FIM'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:allowBackup="false"
+                  android:label="DxTela"
+                  android:icon="@android:drawable/ic_menu_slideshow">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+                      android:theme="@android:style/Theme.Material.NoActionBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".CapturaService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection|microphone|mediaPlayback" />
+              </application>
+          </manifest>
+          FIM
+          cat > app/src/main/java/com/dx/telasom/CapturaService.java <<'FIM'
+          package com.dx.telasom;
+
+          import android.Manifest;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ServiceInfo;
+          import android.os.Build;
+          import android.os.IBinder;
+
+          // o Android exige este serviço para capturar a tela
+          public class CapturaService extends Service {
+              static Runnable pronto;
+              static Runnable aoMutar;
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  // botão "Mutar" da notificação
+                  if (intent != null && "mutar".equals(intent.getAction())) {
+                      if (aoMutar != null) aoMutar.run();
+                      return START_NOT_STICKY;
+                  }
+                  boolean assistindo = intent != null && intent.getBooleanExtra("assistindo", false);
+                  PendingIntent mutar = PendingIntent.getService(this, 1,
+                          new Intent(this, CapturaService.class).setAction("mutar"),
+                          PendingIntent.FLAG_IMMUTABLE);
+                  PendingIntent abrir = PendingIntent.getActivity(this, 2,
+                          new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                          PendingIntent.FLAG_IMMUTABLE);
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel(
+                          "tela", "Transmissão", NotificationManager.IMPORTANCE_LOW));
+                  Notification aviso = new Notification.Builder(this, "tela")
+                          .setContentTitle(assistindo ? "Assistindo" : "Transmitindo sua tela")
+                          .setContentIntent(abrir)
+                          .addAction(new Notification.Action.Builder(
+                                  (android.graphics.drawable.Icon) null, "Mutar / desmutar", mutar).build())
+                          .setSmallIcon(android.R.drawable.ic_menu_slideshow)
+                          .build();
+                  int tipo = assistindo ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                          : ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+                  if (Build.VERSION.SDK_INT >= 30
+                          && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                      tipo |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                  }
+                  startForeground(1, aviso, tipo);
+                  if (pronto != null) {
+                      pronto.run();
+                      pronto = null;
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          FIM
+          cat > app/src/main/java/com/dx/telasom/Estilo.java <<'FIM'
+          package com.dx.telasom;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.drawable.GradientDrawable;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.widget.Button;
+
+          import java.util.Random;
+
+          // aparência do app
+          class Estilo {
+              static int dp(Context c, int valor) {
+                  return Math.round(valor * c.getResources().getDisplayMetrics().density);
+              }
+
+              static GradientDrawable degrade(Context c, int raio, int... cores) {
+                  GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR, cores);
+                  g.setCornerRadius(dp(c, raio));
+                  return g;
+              }
+
+              static Button botao(Context c, String texto, int cor1, int cor2) {
+                  Button b = new Button(c);
+                  b.setText(texto);
+                  b.setAllCaps(false);
+                  b.setTextColor(Color.WHITE);
+                  b.setTextSize(16);
+                  b.setStateListAnimator(null);
+                  b.setBackground(degrade(c, 18, cor1, cor2));
+                  b.setPadding(dp(c, 18), dp(c, 12), dp(c, 18), dp(c, 12));
+                  b.setOnTouchListener((v, e) -> {
+                      boolean apertado = e.getAction() == MotionEvent.ACTION_DOWN
+                              || e.getAction() == MotionEvent.ACTION_MOVE;
+                      float escala = apertado ? 0.95f : 1f;
+                      v.animate().scaleX(escala).scaleY(escala).setDuration(90).start();
+                      return false;
+                  });
+                  return b;
+              }
+
+              // estrelinhas que piscam e sobem devagar
+              static class Brilhos extends View {
+                  private final Paint tinta = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final float[][] pontos = new float[60][4];
+
+                  Brilhos(Context contexto) {
+                      super(contexto);
+                      Random r = new Random();
+                      for (float[] p : pontos) {
+                          p[0] = r.nextFloat();
+                          p[1] = r.nextFloat();
+                          p[2] = 1f + r.nextFloat() * 2.5f;
+                          p[3] = r.nextFloat() * 6.28f;
+                      }
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas tela) {
+                      float tempo = (System.currentTimeMillis() % 1000000L) / 1000f;
+                      float d = getResources().getDisplayMetrics().density;
+                      tinta.setColor(Color.WHITE);
+                      tinta.setStrokeWidth(d);
+                      for (float[] p : pontos) {
+                          float brilho = (float) (0.5 + 0.5 * Math.sin(tempo * 2 + p[3]));
+                          float x = p[0] * getWidth();
+                          float y = ((p[1] - tempo * 0.01f * p[2]) % 1f + 1f) % 1f * getHeight();
+                          float raio = p[2] * d * (0.5f + brilho);
+                          tinta.setAlpha((int) (40 + 190 * brilho));
+                          tela.drawCircle(x, y, raio * 0.5f, tinta);
+                          tela.drawLine(x - raio * 2, y, x + raio * 2, y, tinta);
+                          tela.drawLine(x, y - raio * 2, x, y + raio * 2, tinta);
+                      }
+                      postInvalidateOnAnimation();
+                  }
+              }
+          }
+          FIM
+          cat > app/src/main/java/com/dx/telasom/MainActivity.java <<'FIM'
+          package com.dx.telasom;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.media.AudioManager;
+          import android.media.projection.MediaProjection;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.util.DisplayMetrics;
+          import android.view.Gravity;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+
+          import org.webrtc.*;
+          import org.webrtc.audio.JavaAudioDeviceModule;
+
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.List;
+
+          public class MainActivity extends Activity implements Sinal.Ouvinte {
+              // cole aqui os dados do seu servidor TURN (ExpressTURN) para funcionar no 4G
+              private static final String TURN_SERVIDOR = "";  // ex.: relay1.expressturn.com:3478
+              private static final String TURN_USUARIO = "";
+              private static final String TURN_SENHA = "";
+
+              private Button botaoMutar;
+              private TextView diagnostico;
+              private final Runnable medidor = new Runnable() {
+                  @Override public void run() {
+                      if (isDestroyed() || diagnostico == null) return;
+                      long kb = som.bytes / 1024;
+                      String texto;
+                      if (kb == 0) {
+                          texto = transmissor ? "🔇 Nenhum som enviado ainda" : "🔇 Nenhum som recebido ainda";
+                      } else if (som.pico < 100) {
+                          texto = "🔈 Canal ativo, mas em silêncio (" + kb + " KB)";
+                      } else {
+                          texto = "🔊 Som " + (transmissor ? "enviado" : "recebido") + " (" + kb + " KB)";
+                      }
+                      som.pico = 0;
+                      diagnostico.setText(texto);
+                      principal.postDelayed(this, 2000);
+                  }
+              };
+
+              private TextView criarDiagnostico() {
+                  diagnostico = new TextView(this);
+                  diagnostico.setTextColor(Color.rgb(170, 230, 200));
+                  diagnostico.setGravity(Gravity.CENTER);
+                  diagnostico.setPadding(0, 16, 0, 16);
+                  principal.removeCallbacks(medidor);
+                  principal.post(medidor);
+                  return diagnostico;
+              }
+              private boolean ligado;
+              private final Runnable reconectar = new Runnable() {
+                  @Override public void run() {
+                      if (isDestroyed() || ligado || transmissor || sinal == null) return;
+                      avisar("Reconectando…");
+                      sinal.enviar("hello", "");
+                      principal.postDelayed(this, 15000);
+                  }
+              };
+              private final SomTela som = new SomTela();
+              private final Handler principal = new Handler(Looper.getMainLooper());
+              private EditText codigo;
+              private TextView status;
+              private boolean transmissor;
+              private boolean enviado;
+              private Intent permissaoTela;
+
+              private EglBase egl;
+              private PeerConnectionFactory fabrica;
+              private PeerConnection conexao;
+              private Sinal sinal;
+              private AudioTrack voz;
+              private VideoTrack video;
+              private ScreenCapturerAndroid captura;
+              private SurfaceViewRenderer visor;
+
+              @Override
+              protected void onCreate(Bundle estado) {
+                  super.onCreate(estado);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO,
+                              "android.permission.POST_NOTIFICATIONS"}, 1);
+                  } else {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                  }
+
+                  FrameLayout fundo = new FrameLayout(this);
+                  fundo.setBackground(Estilo.degrade(this, 0,
+                          Color.rgb(12, 10, 32), Color.rgb(45, 22, 90), Color.rgb(12, 26, 56)));
+                  fundo.addView(new Estilo.Brilhos(this));
+
+                  LinearLayout tela = new LinearLayout(this);
+                  tela.setOrientation(LinearLayout.VERTICAL);
+                  int borda = Estilo.dp(this, 24);
+                  tela.setPadding(borda, borda, borda, borda);
+                  tela.setBackground(Estilo.degrade(this, 28,
+                          Color.argb(225, 34, 30, 66), Color.argb(225, 22, 20, 44)));
+
+                  TextView titulo = new TextView(this);
+                  titulo.setText("✨ DxTela ✨");
+                  titulo.setTextSize(34);
+                  titulo.setTextColor(Color.WHITE);
+                  titulo.setGravity(Gravity.CENTER);
+
+                  TextView legenda = new TextView(this);
+                  legenda.setText("Sua tela e seu som, ao vivo");
+                  legenda.setTextColor(Color.rgb(180, 176, 220));
+                  legenda.setGravity(Gravity.CENTER);
+
+                  codigo = new EditText(this);
+                  codigo.setHint("Código da sala");
+                  codigo.setSingleLine(true);
+                  codigo.setGravity(Gravity.CENTER);
+                  codigo.setTextColor(Color.WHITE);
+                  codigo.setHintTextColor(Color.GRAY);
+                  codigo.setPadding(borda, borda / 2, borda, borda / 2);
+                  codigo.setBackground(Estilo.degrade(this, 16,
+                          Color.rgb(16, 14, 34), Color.rgb(20, 18, 40)));
+
+                  Button gerar = Estilo.botao(this, "🎲 Gerar código",
+                          Color.rgb(58, 48, 112), Color.rgb(46, 40, 92));
+                  gerar.setOnClickListener(v -> {
+                      String letras = "abcdefghjkmnpqrstuvwxyz23456789";
+                      java.security.SecureRandom sorteio = new java.security.SecureRandom();
+                      StringBuilder novoCodigo = new StringBuilder();
+                      for (int i = 0; i < 8; i++) {
+                          novoCodigo.append(letras.charAt(sorteio.nextInt(letras.length())));
+                      }
+                      codigo.setText(novoCodigo.toString());
+                  });
+
+                  Button transmitir = Estilo.botao(this, "📱 Transmitir minha tela",
+                          Color.rgb(124, 92, 255), Color.rgb(236, 72, 190));
+                  transmitir.setOnClickListener(v -> comecar(true));
+
+                  Button assistir = Estilo.botao(this, "👀 Assistir",
+                          Color.rgb(30, 140, 220), Color.rgb(32, 190, 160));
+                  assistir.setOnClickListener(v -> comecar(false));
+
+                  status = new TextView(this);
+                  status.setTextColor(Color.WHITE);
+                  status.setGravity(Gravity.CENTER);
+
+                  for (android.view.View item : new android.view.View[]{
+                          titulo, legenda, codigo, gerar, transmitir, assistir, status}) {
+                      LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+                      p.topMargin = Estilo.dp(this, 12);
+                      tela.addView(item, p);
+                  }
+
+                  FrameLayout.LayoutParams centro = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
+                  centro.setMargins(borda, borda, borda, borda);
+                  fundo.addView(tela, centro);
+                  setContentView(fundo);
+              }
+
+              private String sala() {
+                  return codigo.getText().toString().toLowerCase().replaceAll("[^a-z0-9]", "");
+              }
+
+              private void avisar(String texto) {
+                  principal.post(() -> {
+                      status.setText(texto);
+                      setTitle(texto);
+                  });
+              }
+
+              private void comecar(boolean transmitir) {
+                  if (fabrica != null) return;
+                  if (sala().length() < 6) {
+                      avisar("Use um código com 6 ou mais letras ou números");
+                      return;
+                  }
+                  transmissor = transmitir;
+                  if (transmitir) {
+                      MediaProjectionManager m = getSystemService(MediaProjectionManager.class);
+                      startActivityForResult(m.createScreenCaptureIntent(), 2);
+                  } else {
+                      preparar();
+                      mostrarVisor();
+                      CapturaService.aoMutar = this::alternarMicrofone;
+                      startForegroundService(new Intent(this, CapturaService.class)
+                              .putExtra("assistindo", true));
+                      sinal = new Sinal(sala(), this);
+                  }
+              }
+
+              @O
