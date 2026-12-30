@@ -425,4 +425,617 @@ jobs:
                   }
               }
 
-              @O
+              @Override
+              protected void onActivityResult(int pedido, int resultado, Intent dados) {
+                  super.onActivityResult(pedido, resultado, dados);
+                  if (pedido != 2) return;
+                  if (resultado != RESULT_OK || dados == null) {
+                      avisar("Você não permitiu capturar a tela");
+                      return;
+                  }
+                  permissaoTela = dados;
+                  CapturaService.aoMutar = this::alternarMicrofone;
+                  CapturaService.pronto = () -> {
+                      preparar();
+                      capturar();
+                      mostrarControles();
+                      sinal = new Sinal(sala(), this);
+                  };
+                  startForegroundService(new Intent(this, CapturaService.class));
+              }
+
+              private void preparar() {
+                  AudioManager audio = getSystemService(AudioManager.class);
+                  audio.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                  audio.setSpeakerphoneOn(true);
+
+                  egl = EglBase.create();
+                  PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions
+                          .builder(getApplicationContext()).createInitializationOptions());
+                  fabrica = PeerConnectionFactory.builder()
+                          .setAudioDeviceModule(JavaAudioDeviceModule.builder(this).createAudioDeviceModule())
+                          .setVideoEncoderFactory(new DefaultVideoEncoderFactory(egl.getEglBaseContext(), true, true))
+                          .setVideoDecoderFactory(new DefaultVideoDecoderFactory(egl.getEglBaseContext()))
+                          .createPeerConnectionFactory();
+                  voz = fabrica.createAudioTrack("voz", fabrica.createAudioSource(new MediaConstraints()));
+              }
+
+              private void capturar() {
+                  DisplayMetrics m = new DisplayMetrics();
+                  getWindowManager().getDefaultDisplay().getRealMetrics(m);
+                  float escala = 720f / Math.min(m.widthPixels, m.heightPixels);
+                  int largura = Math.round(m.widthPixels * escala) / 2 * 2;
+                  int altura = Math.round(m.heightPixels * escala) / 2 * 2;
+
+                  captura = new ScreenCapturerAndroid(permissaoTela, new MediaProjection.Callback() {
+                      @Override
+                      public void onStop() {
+                          avisar("A captura da tela foi encerrada");
+                      }
+                  });
+                  VideoSource fonte = fabrica.createVideoSource(true);
+                  captura.initialize(SurfaceTextureHelper.create("captura", egl.getEglBaseContext()),
+                          getApplicationContext(), fonte.getCapturerObserver());
+                  captura.startCapture(largura, altura, 30);
+                  video = fabrica.createVideoTrack("tela", fonte);
+                  avisar("Transmitindo. Esperando o amigo na sala " + sala());
+                  principal.postDelayed(() -> {
+                      if (isDestroyed()) return;
+                      if (captura.getMediaProjection() == null
+                              || !som.capturar(captura.getMediaProjection())) {
+                          avisar("Não consegui capturar o som. Permita o microfone ao app.");
+                      }
+                  }, 1000);
+              }
+
+              private void mostrarVisor() {
+                  visor = new SurfaceViewRenderer(this);
+                  visor.init(egl.getEglBaseContext(), null);
+                  visor.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT);
+                  FrameLayout raiz = new FrameLayout(this);
+                  raiz.setBackgroundColor(Color.BLACK);
+                  raiz.addView(visor, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+                  status = new TextView(this);
+                  status.setTextColor(Color.WHITE);
+                  status.setPadding(32, 64, 32, 32);
+                  status.setText("Esperando a transmissão…");
+                  raiz.addView(status);
+                  LinearLayout barra = new LinearLayout(this);
+                  barra.setGravity(Gravity.CENTER);
+                  barra.addView(criarBotaoMutar());
+                  barra.addView(criarBotaoSair());
+                  SeekBar volume = new SeekBar(this);
+                  volume.setMax(100);
+                  volume.setProgress(100);
+                  volume.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override public void onProgressChanged(SeekBar s, int valor, boolean usuario) {
+                          som.volume(valor / 100f);
+                      }
+                      @Override public void onStartTrackingTouch(SeekBar s) { }
+                      @Override public void onStopTrackingTouch(SeekBar s) { }
+                  });
+                  TextView rotulo = new TextView(this);
+                  rotulo.setText("Volume da transmissão");
+                  rotulo.setTextColor(Color.WHITE);
+                  rotulo.setGravity(Gravity.CENTER);
+                  LinearLayout controles = new LinearLayout(this);
+                  controles.setOrientation(LinearLayout.VERTICAL);
+                  controles.addView(criarDiagnostico());
+                  controles.addView(rotulo);
+                  controles.addView(volume);
+                  controles.addView(barra);
+                  FrameLayout.LayoutParams embaixo = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+                  embaixo.bottomMargin = 80;
+                  raiz.addView(controles, embaixo);
+                  setContentView(raiz);
+              }
+
+              private Button criarBotaoMutar() {
+                  botaoMutar = Estilo.botao(this, "Mutar microfone",
+                          Color.rgb(124, 92, 255), Color.rgb(90, 70, 200));
+                  botaoMutar.setOnClickListener(v -> alternarMicrofone());
+                  return botaoMutar;
+              }
+
+              private Button criarBotaoSair() {
+                  Button sair = Estilo.botao(this, "Sair",
+                          Color.rgb(220, 60, 90), Color.rgb(170, 40, 70));
+                  sair.setOnClickListener(v -> finish());
+                  return sair;
+              }
+
+              private void alternarMicrofone() {
+                  if (voz == null) return;
+                  boolean ligado = !voz.enabled();
+                  voz.setEnabled(ligado);
+                  botaoMutar.setText(ligado ? "Mutar microfone" : "Desmutar microfone");
+              }
+
+              private void mostrarControles() {
+                  LinearLayout tela = (LinearLayout) status.getParent();
+                  tela.removeAllViews();
+                  tela.addView(status);
+                  tela.addView(criarDiagnostico());
+                  tela.addView(criarBotaoMutar());
+                  tela.addView(criarBotaoSair());
+              }
+
+              // o botão Voltar manda o app para segundo plano em vez de encerrar
+              @Override
+              public void onBackPressed() {
+                  if (fabrica != null) moveTaskToBack(true);
+                  else super.onBackPressed();
+              }
+
+              @Override
+              public void conectado() {
+                  principal.post(() -> sinal.enviar(transmissor ? "host" : "hello", ""));
+              }
+
+              @Override
+              public void erro(String texto) {
+                  avisar(texto);
+              }
+
+              @Override
+              public void recebido(String tipo, String dados) {
+                  principal.post(() -> {
+                      if (isDestroyed()) return;
+                      if (transmissor && tipo.equals("hello")) oferecer();
+                      else if (transmissor && tipo.equals("answer") && conexao != null) {
+                          conexao.setRemoteDescription(new Passo(null),
+                                  new SessionDescription(SessionDescription.Type.ANSWER, dados));
+                      } else if (!transmissor && tipo.equals("host")) sinal.enviar("hello", "");
+                      else if (!transmissor && tipo.equals("offer")) responder(dados);
+                  });
+              }
+
+              private void novaConexao(String tipoResposta) {
+                  som.usarCanal(null);
+                  ligado = false;
+                  if (conexao != null) conexao.dispose();
+                  enviado = false;
+                  List<PeerConnection.IceServer> servidores = new ArrayList<>();
+                  servidores.add(PeerConnection.IceServer
+                          .builder("stun:stun.l.google.com:19302").createIceServer());
+                  if (!TURN_SERVIDOR.isEmpty()) {
+                      for (String transporte : new String[]{"udp", "tcp"}) {
+                          servidores.add(PeerConnection.IceServer
+                                  .builder("turn:" + TURN_SERVIDOR + "?transport=" + transporte)
+                                  .setUsername(TURN_USUARIO)
+                                  .setPassword(TURN_SENHA)
+                                  .createIceServer());
+                      }
+                  }
+                  PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(servidores);
+                  config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+
+                  conexao = fabrica.createPeerConnection(config, new PeerConnection.Observer() {
+                      @Override public void onSignalingChange(PeerConnection.SignalingState s) { }
+                      @Override public void onIceConnectionChange(PeerConnection.IceConnectionState s) {
+                          if (s == PeerConnection.IceConnectionState.CONNECTED
+                                  || s == PeerConnection.IceConnectionState.COMPLETED) {
+                              principal.post(() -> {
+                                  ligado = true;
+                                  principal.removeCallbacks(reconectar);
+                              });
+                              avisar("Conectado ✅");
+                          }
+                          if (s == PeerConnection.IceConnectionState.FAILED
+                                  || s == PeerConnection.IceConnectionState.DISCONNECTED) {
+                              principal.post(() -> {
+                                  ligado = false;
+                                  principal.removeCallbacks(reconectar);
+                                  principal.postDelayed(reconectar, 5000);
+                              });
+                          }
+                          if (s == PeerConnection.IceConnectionState.FAILED)
+                              avisar("A rede bloqueou a conexão. Confira os dados do TURN.");
+                          if (s == PeerConnection.IceConnectionState.DISCONNECTED) avisar("Conexão perdida");
+                      }
+                      @Override public void onIceConnectionReceivingChange(boolean b) { }
+                      @Override public void onIceGatheringChange(PeerConnection.IceGatheringState s) {
+                          if (s == PeerConnection.IceGatheringState.COMPLETE) {
+                              principal.post(() -> mandar(tipoResposta));
+                          }
+                      }
+                      @Override public void onIceCandidate(IceCandidate c) { }
+                      @Override public void onIceCandidatesRemoved(IceCandidate[] c) { }
+                      @Override public void onAddStream(MediaStream s) { }
+                      @Override public void onRemoveStream(MediaStream s) { }
+                      @Override public void onDataChannel(DataChannel canal) {
+                          canal.registerObserver(new DataChannel.Observer() {
+                              @Override public void onBufferedAmountChange(long antes) { }
+                              @Override public void onStateChange() { }
+                              @Override public void onMessage(DataChannel.Buffer pacote) {
+                                  som.tocar(pacote.data);
+                              }
+                          });
+                      }
+                      @Override public void onRenegotiationNeeded() { }
+                      @Override public void onAddTrack(RtpReceiver receptor, MediaStream[] fluxos) {
+                          if (receptor.track() instanceof VideoTrack) {
+                              VideoTrack recebido = (VideoTrack) receptor.track();
+                              principal.post(() -> recebido.addSink(visor));
+                          }
+                      }
+                  });
+              }
+
+              // envia a descrição já com os endereços de rede incluídos
+              private void mandar(String tipo) {
+                  if (enviado || conexao == null || conexao.getLocalDescription() == null) return;
+                  enviado = true;
+                  sinal.enviar(tipo, conexao.getLocalDescription().description);
+              }
+
+              private void oferecer() {
+                  novaConexao("offer");
+                  conexao.addTrack(voz, Collections.singletonList("dx"));
+                  RtpSender envio = conexao.addTrack(video, Collections.singletonList("dx"));
+                  RtpParameters p = envio.getParameters();
+                  p.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE;
+                  for (RtpParameters.Encoding e : p.encodings) {
+                      e.maxBitrateBps = 4_000_000;
+                      e.maxFramerate = 30;
+                  }
+                  envio.setParameters(p);
+                  DataChannel.Init opcoes = new DataChannel.Init();
+                  opcoes.ordered = false;
+                  opcoes.maxRetransmits = 0;
+                  som.usarCanal(conexao.createDataChannel("som", opcoes));
+                  conexao.createOffer(new Passo(oferta -> {
+                      conexao.setLocalDescription(new Passo(null), oferta);
+                      principal.postDelayed(() -> mandar("offer"), 4000);
+                  }), new MediaConstraints());
+              }
+
+              private void responder(String sdp) {
+                  novaConexao("answer");
+                  conexao.setRemoteDescription(new Passo(null),
+                          new SessionDescription(SessionDescription.Type.OFFER, sdp));
+                  conexao.addTrack(voz, Collections.singletonList("dx"));
+                  conexao.createAnswer(new Passo(resposta -> {
+                      conexao.setLocalDescription(new Passo(null), resposta);
+                      principal.postDelayed(() -> mandar("answer"), 4000);
+                  }), new MediaConstraints());
+              }
+
+              private interface Criado {
+                  void pronto(SessionDescription descricao);
+              }
+
+              private class Passo implements SdpObserver {
+                  private final Criado criado;
+
+                  Passo(Criado criado) {
+                      this.criado = criado;
+                  }
+
+                  @Override public void onCreateSuccess(SessionDescription d) {
+                      principal.post(() -> {
+                          if (criado != null) criado.pronto(d);
+                      });
+                  }
+                  @Override public void onSetSuccess() { }
+                  @Override public void onCreateFailure(String e) { avisar("Erro ao criar: " + e); }
+                  @Override public void onSetFailure(String e) { avisar("Erro ao aplicar: " + e); }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  principal.removeCallbacksAndMessages(null);
+                  CapturaService.aoMutar = null;
+                  CapturaService.pronto = null;
+                  if (sinal != null) sinal.fechar();
+                  som.usarCanal(null);
+                  if (captura != null) {
+                      try {
+                          captura.stopCapture();
+                      } catch (Exception ignorado) { }
+                  }
+                  if (conexao != null) conexao.dispose();
+                  conexao = null;
+                  som.parar();
+                  if (visor != null) visor.release();
+                  stopService(new Intent(this, CapturaService.class));
+                  super.onDestroy();
+              }
+          }
+          FIM
+          cat > app/src/main/java/com/dx/telasom/Sinal.java <<'FIM'
+          package com.dx.telasom;
+
+          import android.util.Base64;
+
+          import org.json.JSONObject;
+
+          import java.io.BufferedReader;
+          import java.io.ByteArrayInputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.zip.GZIPInputStream;
+          import java.util.zip.GZIPOutputStream;
+
+          // troca de mensagens entre os dois celulares pelo serviço público ntfy.sh
+          class Sinal {
+              interface Ouvinte {
+                  void conectado();
+                  void recebido(String tipo, String dados);
+                  void erro(String texto);
+              }
+
+              private final String endereco;
+              private final Ouvinte ouvinte;
+              private final ExecutorService envio = Executors.newSingleThreadExecutor();
+              private volatile boolean ativo = true;
+
+              Sinal(String codigo, Ouvinte ouvinte) {
+                  this.endereco = "https://ntfy.sh/dxtela-" + codigo;
+                  this.ouvinte = ouvinte;
+                  new Thread(this::escutar).start();
+              }
+
+              private void escutar() {
+                  while (ativo) {
+                      try {
+                          HttpURLConnection c = (HttpURLConnection) new URL(endereco + "/json").openConnection();
+                          c.setReadTimeout(90000);
+                          try (BufferedReader r = new BufferedReader(
+                                  new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                              String linha;
+                              while (ativo && (linha = r.readLine()) != null) {
+                                  JSONObject o = new JSONObject(linha);
+                                  String evento = o.optString("event");
+                                  if (evento.equals("open")) ouvinte.conectado();
+                                  if (evento.equals("message")) {
+                                      JSONObject m = new JSONObject(o.getString("message"));
+                                      String d = m.optString("d");
+                                      ouvinte.recebido(m.getString("t"), d.isEmpty() ? "" : abrir(d));
+                                  }
+                              }
+                          }
+                      } catch (Exception e) {
+                          if (ativo) ouvinte.erro("Sem conexão com o servidor: " + e.getMessage());
+                      }
+                      try {
+                          Thread.sleep(2000);
+                      } catch (InterruptedException e) {
+                          return;
+                      }
+                  }
+              }
+
+              void enviar(String tipo, String dados) {
+                  if (!ativo) return;
+                  envio.execute(() -> {
+                      try {
+                          JSONObject m = new JSONObject();
+                          m.put("t", tipo);
+                          if (!dados.isEmpty()) m.put("d", fechar(dados));
+                          HttpURLConnection c = (HttpURLConnection) new URL(endereco).openConnection();
+                          c.setRequestMethod("POST");
+                          c.setDoOutput(true);
+                          c.setRequestProperty("Cache", "no");
+                          try (OutputStream s = c.getOutputStream()) {
+                              s.write(m.toString().getBytes(StandardCharsets.UTF_8));
+                          }
+                          int codigo = c.getResponseCode();
+                          if (codigo != 200) ouvinte.erro("O servidor recusou a mensagem: " + codigo);
+                          c.disconnect();
+                      } catch (Exception e) {
+                          ouvinte.erro("Falha ao enviar: " + e.getMessage());
+                      }
+                  });
+              }
+
+              void fechar() {
+                  ativo = false;
+                  envio.shutdown();
+              }
+
+              private static String fechar(String texto) throws IOException {
+                  ByteArrayOutputStream saida = new ByteArrayOutputStream();
+                  try (GZIPOutputStream z = new GZIPOutputStream(saida)) {
+                      z.write(texto.getBytes(StandardCharsets.UTF_8));
+                  }
+                  return Base64.encodeToString(saida.toByteArray(), Base64.NO_WRAP);
+              }
+
+              private static String abrir(String texto) throws IOException {
+                  byte[] bytes = Base64.decode(texto, Base64.NO_WRAP);
+                  try (InputStream z = new GZIPInputStream(new ByteArrayInputStream(bytes))) {
+                      ByteArrayOutputStream saida = new ByteArrayOutputStream();
+                      byte[] parte = new byte[1024];
+                      int n;
+                      while ((n = z.read(parte)) > 0) saida.write(parte, 0, n);
+                      return saida.toString("UTF-8");
+                  }
+              }
+          }
+          FIM
+          cat > app/src/main/java/com/dx/telasom/SomTela.java <<'FIM'
+          package com.dx.telasom;
+
+          import android.media.AudioAttributes;
+          import android.media.AudioFormat;
+          import android.media.AudioPlaybackCaptureConfiguration;
+          import android.media.AudioRecord;
+          import android.media.AudioTrack;
+          import android.media.projection.MediaProjection;
+
+          import org.webrtc.DataChannel;
+
+          import java.nio.ByteBuffer;
+
+          // som dos apps e jogos: capturado num celular e tocado no outro
+          class SomTela {
+              private static final int TAXA = 24000;
+              private static final int PEDACO = 960; // 20 ms em mono 16 bits
+
+              private final Object trava = new Object();
+              private DataChannel canal;
+              private AudioRecord gravador;
+              private AudioTrack tocador;
+              private float volume = 1f;
+              volatile long bytes;   // som enviado ou recebido
+              volatile int pico;     // maior volume desde a última leitura
+
+              private void medir(byte[] dados, int n) {
+                  int maior = pico;
+                  for (int i = 0; i + 1 < n; i += 2) {
+                      int amostra = Math.abs((short) ((dados[i] & 0xff) | (dados[i + 1] << 8)));
+                      if (amostra > maior) maior = amostra;
+                  }
+                  pico = maior;
+              }
+              private volatile boolean gravando;
+              private Thread linha;
+
+              void usarCanal(DataChannel novo) {
+                  synchronized (trava) {
+                      canal = novo;
+                  }
+              }
+
+              boolean capturar(MediaProjection projecao) {
+                  try {
+                      AudioPlaybackCaptureConfiguration config =
+                              new AudioPlaybackCaptureConfiguration.Builder(projecao)
+                                      .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                                      .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                                      .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                                      .build();
+                      gravador = new AudioRecord.Builder()
+                              .setAudioFormat(new AudioFormat.Builder()
+                                      .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                      .setSampleRate(TAXA)
+                                      .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                                      .build())
+                              .setBufferSizeInBytes(PEDACO * 8)
+                              .setAudioPlaybackCaptureConfig(config)
+                              .build();
+                      gravador.startRecording();
+                  } catch (Exception e) {
+                      return false;
+                  }
+                  gravando = true;
+                  linha = new Thread(() -> {
+                      byte[] parte = new byte[PEDACO];
+                      while (gravando) {
+                          int n = gravador.read(parte, 0, parte.length);
+                          if (n <= 0) continue;
+                          medir(parte, n);
+                          byte[] copia = new byte[n];
+                          System.arraycopy(parte, 0, copia, 0, n);
+                          synchronized (trava) {
+                              // se a internet atrasar, descarta em vez de acumular
+                              if (canal != null && canal.state() == DataChannel.State.OPEN
+                                      && canal.bufferedAmount() < 48000) {
+                                  canal.send(new DataChannel.Buffer(ByteBuffer.wrap(copia), true));
+                                  bytes += copia.length;
+                              }
+                          }
+                      }
+                  });
+                  linha.start();
+                  return true;
+              }
+
+              synchronized void tocar(ByteBuffer dados) {
+                  if (tocador == null) {
+                      int minimo = AudioTrack.getMinBufferSize(TAXA,
+                              AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                      tocador = new AudioTrack.Builder()
+                              .setAudioAttributes(new AudioAttributes.Builder()
+                                      .setUsage(AudioAttributes.USAGE_MEDIA)
+                                      .build())
+                              .setAudioFormat(new AudioFormat.Builder()
+                                      .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                      .setSampleRate(TAXA)
+                                      .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                      .build())
+                              .setBufferSizeInBytes(Math.max(minimo * 2, PEDACO * 10))
+                              .build();
+                      tocador.setVolume(volume);
+                      tocador.play();
+                  }
+                  byte[] parte = new byte[dados.remaining()];
+                  dados.get(parte);
+                  medir(parte, parte.length);
+                  bytes += parte.length;
+                  tocador.write(parte, 0, parte.length, AudioTrack.WRITE_NON_BLOCKING);
+              }
+
+              // volume só do som da transmissão, de 0 a 1
+              synchronized void volume(float novo) {
+                  volume = novo;
+                  if (tocador != null) tocador.setVolume(novo);
+              }
+
+              void parar() {
+                  gravando = false;
+                  usarCanal(null);
+                  if (gravador != null) {
+                      gravador.stop();
+                      try {
+                          if (linha != null) linha.join(500);
+                      } catch (InterruptedException ignorado) { }
+                      gravador.release();
+                      gravador = null;
+                  }
+                  synchronized (this) {
+                      if (tocador != null) {
+                          tocador.release();
+                          tocador = null;
+                      }
+                  }
+              }
+          }
+          FIM
+          cat > build.gradle <<'FIM'
+          plugins { id "com.android.application" version "8.11.1" apply false }
+          FIM
+          cat > gradle.properties <<'FIM'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          FIM
+          cat > settings.gradle <<'FIM'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "DxTela"
+          include ":app"
+          FIM
+      - name: Colocar dados do TURN (opcional)
+        env:
+          TURN_SERVIDOR: ${{ secrets.TURN_SERVIDOR }}
+          TURN_USUARIO: ${{ secrets.TURN_USUARIO }}
+          TURN_SENHA: ${{ secrets.TURN_SENHA }}
+        run: |
+          python3 - <<'FIM'
+          import os, json
+          f = 'app/src/main/java/com/dx/telasom/MainActivity.java'
+          s = open(f, encoding='utf-8').read()
+          for nome in ('TURN_SERVIDOR', 'TURN_USUARIO', 'TURN_SENHA'):
+              valor = json.dumps(os.environ.get(nome, '').strip())
+              s = s.replace(nome + ' = "";', nome + ' = ' + valor + ';')
+          open(f, 'w', encoding='utf-8').write(s)
+          FIM
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DxTela-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
